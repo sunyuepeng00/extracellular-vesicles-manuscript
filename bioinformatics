@@ -1,0 +1,63 @@
+# ARG profiling with SARG and CARD
+
+# ARGs-OAP with SARG
+args_oap stage_one -i reads -o oap_stage1 -f fq -t 16
+args_oap stage_two -i oap_stage1 -o oap_results -t 16
+
+# DIAMOND BLASTp against CARD
+diamond blastp --db db/CARD.dmnd --query HS_SU_clustered_proteins.faa --evalue 1e-5 --query-cover 80 -b 5 -c 1 -o HS_SU.card.txt
+
+# Amino acid identity >= 40%
+awk -F '\t' '$3 >= 40' HS_SU.card.txt > HS_SU.card.filtered.tsv
+
+# Assembly, viral filtering and protein clustering
+
+# MEGAHIT assembly and QUAST statistics
+set -eo pipefail
+megahit -1 reads/HS_SU_clean_R1.fq.gz -2 reads/HS_SU_clean_R2.fq.gz --presets meta-large -o assembly
+quast.py assembly/final.contigs.fa -o quast
+
+# DeepVirFinder screening
+dvf.py -i assembly/final.contigs.fa -o dvf -l 1000 -c 2
+awk -F '\t' 'NR > 1 && $3 > 0.8 && $4 < 0.05 {print $1}' dvf/final.contigs.fa_gt1000bp_dvfpred.txt | cut -d ' ' -f1 > dvf.ids
+
+# VirSorter2 v2.2.4 screening of candidate contigs
+: > viral.ids
+if [ -s dvf.ids ]; then
+    seqkit grep -f dvf.ids assembly/final.contigs.fa -o candidates.fa
+    virsorter run -i candidates.fa -w vs2 --min-length 1000 --min-score 0.9 -j 50
+    cut -f1 vs2/final-viral-score.tsv | sed -n 's/||full$//p' > viral.ids
+fi
+
+# Remove contigs labeled ||full
+if [ -s viral.ids ]; then
+    seqkit grep -v -f viral.ids assembly/final.contigs.fa -o clean_assembly.fa
+else
+    cp assembly/final.contigs.fa clean_assembly.fa
+fi
+
+# ORF prediction and protein clustering
+prodigal -i clean_assembly.fa -a HS_SU_proteins.faa -p meta
+cd-hit -i HS_SU_proteins.faa -o HS_SU_clustered_proteins.faa -c 0.95 -aS 0.85
+
+# Mobile genetic elements
+
+# Insertion sequences and integrons
+isescan.py --seqfile assembly/final.contigs.fa --output isescan_out --nthread 30
+integron_finder assembly/final.contigs.fa --outdir integrons --local-max --evalue-attc 1e-2 --cpu 32
+
+# Plasmid prediction and classification
+genomad end-to-end --cleanup --min-score 0.7 assembly/final.contigs.fa genomad_out db/genomad_db
+Plascad -i genomad_out/final.contigs_summary/final.contigs_plasmid.fna -n
+
+# Plasmid proteins against CARD
+diamond blastp --db db/CARD.dmnd --query genomad_out/final.contigs_summary/final.contigs_plasmid_proteins.faa --evalue 1e-5 --query-cover 80 -b 5 -c 1 -o HS_SU.plasmid.card.txt
+awk -F '\t' '$3 >= 40' HS_SU.plasmid.card.txt > HS_SU.plasmid.card.filtered.tsv
+
+# Taxonomic profiling and paired rRNA extraction
+
+# MetaPhlAn 4 taxonomic profiling
+metaphlan reads/HS_SU_clean_R1.fq.gz,reads/HS_SU_clean_R2.fq.gz --input_type fastq --nproc 16 --bowtie2db db/metaphlan --index mpa_vJan25_CHOCOPhlAnSGB_202503 --add_viruses --bowtie2out HS_SU.bowtie2.bz2 -o HS_SU.profile.txt
+
+# Paired rRNA extraction with RiboDetector
+ribodetector_cpu -t 20 -l 100 -i reads/HS_SU_clean_R1.fq.gz reads/HS_SU_clean_R2.fq.gz -e rrna -r HS_SU_clean_16S_rRNA.R1.fq HS_SU_clean_16S_rRNA.R2.fq -o HS_SU.non_rRNA_R1.fq HS_SU.non_rRNA_R2.fq
